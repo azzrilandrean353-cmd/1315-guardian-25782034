@@ -1,0 +1,28 @@
+all:
+  vars:
+    ansible_connection: network_cli
+    ansible_network_os: ios
+    ansible_user: azril
+    ansible_password: "123"
+    ansible_become: true
+    ansible_become_method: enable
+    ansible_become_password: "cisco"
+  children:
+    routers:
+      hosts:
+        R1:
+          ansible_host: 192.168.34.147
+    switches:
+      hosts:
+        CORE:
+          ansible_host: 192.168.34.160   
+        S1:
+          ansible_host: 192.168.34.110
+        S2:
+          ansible_host: 192.168.34.158
+        S3:
+          ansible_host: 192.168.34.159
+        S4:
+          ansible_host: 192.168.34.109
+        S5:
+          ansible_host: 192.168.34.108
