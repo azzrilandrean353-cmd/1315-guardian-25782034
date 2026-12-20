@@ -1,5 +1,5 @@
 npm_xyz: "034"
-syslog_server: 10.0.87.2
+syslog_server: 192.168.34.1
 
 guardian:
  poll_interval: 15
@@ -15,5 +15,34 @@ router_policy:
 switch_policy:
  critical_vlan:
    id: 287
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
    name: GUARDIAN_034
 

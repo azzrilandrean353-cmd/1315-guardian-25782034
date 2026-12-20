@@ -1,6 +1,7 @@
 import csv
 import os
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -10,7 +11,8 @@ from netmiko import ConnectHandler
 
 INVENTORY = "inventory.yaml"
 POLICY_FILE = "desired_state.yaml"
-
+PLAYBOOK = "deploy_golden.yaml"
+HEAL_ENABLED = True
 CSV_COLS = ["timestamp", "cycle", "device", "code", "item",
             "expected", "actual", "status", "action"]
 
@@ -98,12 +100,30 @@ def poll_device(dev, policy):
 
 def poll_all(devices, policy):
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        return list(pool.map(lambda d: poll_device(d, policy), devices))
+       return list(pool.map(lambda d: poll_device(d, policy), devices))  
+
+def run_ansible(hosts):
+    cmd = ["ansible-playbook", "-i", INVENTORY, PLAYBOOK,
+           "--limit", ",".join(hosts)]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=300)
+        text = (p.stdout + p.stderr).strip()
+        if "PLAY RECAP" in text:
+            text = text.split("PLAY RECAP")[-1]
+        return p.returncode, text.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "timeout after 300 s"
+
+def report(xyz, text):
+    with open("incident_report_%s.md" % xyz, "a") as f:
+        f.write(text + "\n")
 
 def main():
     policy = yaml.safe_load(open(POLICY_FILE))
     xyz = policy["npm_xyz"]
     interval = policy["guardian"]["poll_interval"]
+    max_heal = policy["guardian"]["max_heal_attempts"]
     devices = load_devices()
 
     csv_file = "monitoring_log_%s.csv" % xyz
@@ -111,9 +131,9 @@ def main():
         with open(csv_file, "w", newline="") as f:
             csv.writer(f).writerow(CSV_COLS)
 
-    print("[GUARDIAN-%s] monitoring %s every %ss (WATCH only)" %
+    print("[GUARDIAN-%s] monitoring %s every %ss" %
           (xyz, ", ".join(d["name"] for d in devices), interval))
-    cycle = 0
+    cycle, incident, n_inc = 0, None, 0
 
     try:
         while True:
@@ -123,28 +143,82 @@ def main():
             t0 = time.time()
             polled = poll_all(devices, policy)
 
-            rows = []
+            rows, drift_hosts, down = [], set(), []
             for name, rs, err in polled:
                 if err:
+                    down.append(name)
                     print("  [UNREACHABLE] %s: %s" % (name, err[:60]))
                     rows.append({"device": name, "code": "-", "item": "ssh",
                                  "expected": "reachable", "actual": "unreachable",
-                                 "status": "UNREACHABLE", "action": "NONE"})
+                                 "status": "UNREACHABLE"})
                     continue
                 for r in rs:
                     r["device"] = name
-                    r["action"] = "NONE"
                     rows.append(r)
                     if r["status"] == "DRIFT":
+                        drift_hosts.add(name)
                         print("  [DRIFT] %s %s %s: expected %s, actual %s" %
                               (name, r["code"], r["item"], r["expected"], r["actual"]))
                     else:
                         print("  [OK]   %s %s %s" % (name, r["code"], r["item"]))
             print("  polled %d devices in %.1fs" % (len(devices), time.time() - t0))
+            drifted = sorted(drift_hosts)
+            if HEAL_ENABLED and drifted:
+                if incident is None:
+                    n_inc += 1
+                    incident = {"id": n_inc, "start": time.time(), "attempts": 0,
+                                "escalated": False, "keys": set()}
+                    table = "\n".join(
+                        "| %s | %s | %s | %s |" %
+                        (r["device"], r["code"], r["item"], r["actual"])
+                        for r in rows if r["status"] == "DRIFT")
+                    report(xyz, "\n## Incident #%d - detected %s\n"
+                                "| Device | Code | Item | Actual |\n"
+                                "| --- | --- | --- | --- |\n%s" % (n_inc, ts, table))
+                incident["keys"] |= {(r["device"], r["code"])
+                                     for r in rows if r["status"] == "DRIFT"}
+
+                if incident["attempts"] < max_heal:
+                    incident["attempts"] += 1
+                    a = incident["attempts"]
+                    lim = ",".join(drifted)
+                    print("  [AUTO-HEAL] attempt %d/%d: %s --limit %s" %
+                          (a, max_heal, PLAYBOOK, lim))
+                    rc, recap = run_ansible(drifted)
+                    print("  " + recap.replace("\n", "\n  "))
+                    report(xyz, "### Remediation attempt %d\n"
+                                "%s --limit %s -> exit %d\n```\n%s\n```" %
+                                (a, PLAYBOOK, lim, rc, recap))
+                    action = "TRIGGER_ANSIBLE"
+                else:
+                    if not incident["escalated"]:
+                        report(xyz, "### Escalation (%s)\n"
+                                    "Still drifting after %d remediation attempts." %
+
+                                    (ts, max_heal))
+                        incident["escalated"] = True
+                    print("  [ESCALATE] auto-heal limit reached, waiting for a human")
+                    action = "ESCALATE_HUMAN"
+                for r in rows:
+                    if r["status"] == "DRIFT":
+                        r["action"] = action
+
+            elif HEAL_ENABLED and incident and not down:
+                secs = int(time.time() - incident["start"])
+                print("  [RECOVERED] incident #%d closed, time to recover %ds" %
+                      (incident["id"], secs))
+                report(xyz, "### Verified recovered (%s)\n"
+                            "Time to recover: %d s after %d attempt(s)." %
+                            (ts, secs, incident["attempts"]))
+                for r in rows:
+                    if (r["device"], r["code"]) in incident["keys"]:
+                        r["action"] = "VERIFIED_RECOVERED"
+                incident = None
 
             with open(csv_file, "a", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=CSV_COLS)
                 for r in rows:
+                    r.setdefault("action", "NONE")
                     w.writerow({"timestamp": ts, "cycle": cycle,
                                 **{k: r[k] for k in CSV_COLS[2:]}})
             time.sleep(interval)
